@@ -1,0 +1,163 @@
+name: ModForge isolated build
+
+on:
+  repository_dispatch:
+    types: [modforge-build]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Validate build id
+        run: |
+          BUILD_ID='${{ github.event.client_payload.build_id }}'
+          case "$BUILD_ID" in
+            ''|*[!0-9a-fA-F-]*) echo "Invalid build id"; exit 1;;
+          esac
+          echo "BUILD_ID=$BUILD_ID" >> "$GITHUB_ENV"
+          mkdir -p work/sources work/out
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zip unzip curl jq file >/dev/null
+
+      - name: Download sources
+        env:
+          SUPABASE_URL: ${{ secrets.MODFORGE_SUPABASE_URL }}
+          SERVICE_KEY: ${{ secrets.MODFORGE_SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -e
+          LIST=$(curl -sSf -X POST "$SUPABASE_URL/storage/v1/object/list/modforge-sources" \
+            -H "Authorization: Bearer $SERVICE_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"prefix\":\"builds/$BUILD_ID/\",\"limit\":100}")
+          echo "$LIST" | jq -e '.[] | select(.name == "source.zip")' >/dev/null || { echo "source.zip not found for build $BUILD_ID"; exit 1; }
+          curl -sSf -o work/sources/source.zip \
+            -H "Authorization: Bearer $SERVICE_KEY" \
+            "$SUPABASE_URL/storage/v1/object/authenticated/modforge-sources/builds/$BUILD_ID/source.zip"
+          GEN_URL="$SUPABASE_URL/storage/v1/object/authenticated/modforge-sources/builds/$BUILD_ID/generated_files.json"
+          CODE=$(curl -sS -o work/sources/generated_files.json -w '%{http_code}' \
+            -H "Authorization: Bearer $SERVICE_KEY" "$GEN_URL")
+          if [ "$CODE" != "200" ]; then
+            echo '[]' > work/sources/generated_files.json
+          fi
+          # Download dependency jars into proj/libs
+          mkdir -p work/proj/libs
+          DEPS=$(curl -sS -X POST "$SUPABASE_URL/storage/v1/object/list/modforge-sources" \
+            -H "Authorization: Bearer $SERVICE_KEY" \
+            -H "Content-Type: application/json" \
+            -d "{\"prefix\":\"builds/$BUILD_ID/deps/\",\"limit\":50}")
+          echo "$DEPS" | jq -r '.[] | select(.name | endswith(".jar")) | .name' | while read -r DEP; do
+            [ -n "$DEP" ] || continue
+            curl -sSf -o "work/proj/libs/$DEP" \
+              -H "Authorization: Bearer $SERVICE_KEY" \
+              "$SUPABASE_URL/storage/v1/object/authenticated/modforge-sources/builds/$BUILD_ID/deps/$DEP"
+            echo "dependency downloaded: $DEP"
+          done || true
+          echo "sources downloaded: $(stat -c%s work/sources/source.zip) bytes"
+
+      - name: Unpack sources
+        run: |
+          set -e
+          cd work/sources
+          case "$(file -b source.zip)" in
+            *"Zip archive"*) ;;
+            *) echo "source.zip is not a zip file"; exit 1;;
+          esac
+          # -d with a fresh dir; unzip refuses absolute and .. paths by default.
+          # Reject archives whose entry names try to escape the extraction dir.
+          if unzip -l source.zip | awk 'NR>3 {print $NF}' | grep -E '(^|/)\.\.(/|$)|^[A-Za-z]:' >/dev/null; then
+            echo "ZIP contains unsafe paths"; exit 1
+          fi
+          unzip -q -o -d src source.zip
+          cd ..
+          # If the archive has a single top-level folder, use it as project root.
+          # Keep the downloaded libs/ folder regardless.
+          COUNT=$(ls -A sources/src | wc -l)
+          if [ "$COUNT" = "1" ] && [ -d "sources/src/$(ls sources/src)" ]; then
+            mv "sources/src/$(ls sources/src)"/* proj/ 2>/dev/null || true
+          else
+            mv sources/src/* proj/ 2>/dev/null || true
+          fi
+          ls -la proj | head -50
+
+      - name: Overlay generated Gradle files
+        run: |
+          set -e
+          cd work
+          node -e "
+            const fs=require('fs'), path=require('path');
+            const files=JSON.parse(fs.readFileSync('sources/generated_files.json','utf8'));
+            if (!Array.isArray(files)) process.exit(0);
+            for (const f of files) {
+              if (!/^[\w/-]+\.[\w.]+$/.test(f.path)) { console.log('skip unsafe path', f.path); continue; }
+              const dest='proj/'+f.path;
+              fs.mkdirSync(path.dirname(dest),{recursive:true});
+              fs.writeFileSync(dest, Buffer.from(f.content_b64,'base64'));
+              console.log('wrote', dest);
+            }
+          "
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build with Gradle
+        working-directory: work/proj
+        run: |
+          set -o pipefail
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew build --no-daemon --stacktrace 2>&1 | tee /tmp/build.log
+          else
+            curl -sSfL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.1.1-bin.zip
+            unzip -q -o -d /tmp/gradle /tmp/gradle.zip
+            /tmp/gradle/gradle-8.1.1/bin/gradle build --no-daemon --stacktrace 2>&1 | tee /tmp/build.log
+          fi
+
+      - name: Collect result
+        if: always()
+        working-directory: work
+        run: |
+          set -e
+          touch /tmp/build.log
+          JAR=$(find proj/build/libs -maxdepth 1 -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' 2>/dev/null | head -n 1 || true)
+          if [ -n "$JAR" ] && grep -q 'BUILD SUCCESSFUL' /tmp/build.log; then
+            B64=$(base64 -w 0 "$JAR")
+            jq -n --arg buildId "$BUILD_ID" --arg outcome "exitoso" --rawfile log /tmp/build.log --arg jarB64 "$B64" --arg jarName "$(basename "$JAR")" \
+              '{buildId:$buildId,outcome:$outcome,log:$log,jarB64:$jarB64,jarName:$jarName}' > out/payload.json
+            echo "BUILD OK: $JAR"
+          else
+            tail -c 180000 /tmp/build.log > /tmp/trimmed.log
+            jq -n --arg buildId "$BUILD_ID" --arg outcome "fallido" --rawfile log /tmp/trimmed.log \
+              '{buildId:$buildId,outcome:$outcome,log:$log}' > out/payload.json
+            echo "BUILD FAILED - log captured"
+          fi
+          ls -la out/
+
+      - name: Send callback
+        if: always()
+        working-directory: work
+        env:
+          SUPABASE_URL: ${{ secrets.MODFORGE_SUPABASE_URL }}
+          CALLBACK_SECRET: ${{ secrets.MODFORGE_BUILD_CALLBACK_SECRET }}
+        run: |
+          set -e
+          python3 - <<'PYEOF'
+          import json, os, urllib.request
+          with open('out/payload.json') as f:
+              payload = json.load(f)
+          url = os.environ['SUPABASE_URL'].rstrip('/') + '/functions/v1/modforge-build-callback'
+          data = json.dumps(payload).encode()
+          print('callback payload bytes:', len(data))
+          req = urllib.request.Request(url, data=data, headers={
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + os.environ['CALLBACK_SECRET'],
+          })
+          with urllib.request.urlopen(req, timeout=300) as resp:
+              print('callback status:', resp.status, resp.read().decode()[:500])
+          PYEOF

@@ -1,0 +1,13 @@
+{
+  "projectId": "73874301",
+  "functions": {
+    "modforge-build-callback": {
+      "hasChanged": false,
+      "hash": "e5ceccb047e75d4f3d97ee69a644f285ddaebdadac7fb680281bdcabbba10d27"
+    },
+    "modforge-create-build": {
+      "hasChanged": false,
+      "hash": "25f587f96f21a1f64dfd87afab55be42cc48db549112b8f214de3ca9088375f1"
+    }
+  }
+}

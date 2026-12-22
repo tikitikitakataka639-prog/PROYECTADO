@@ -1,0 +1,7 @@
+project_id = "modforge"
+
+[functions.modforge-create-build]
+verify_jwt = true
+
+[functions.modforge-build-callback]
+verify_jwt = false
